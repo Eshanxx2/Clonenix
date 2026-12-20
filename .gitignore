@@ -1,0 +1,6 @@
+*.p12
+keystore/
+build/
+.gradle/
+local.properties
+*.idsig
