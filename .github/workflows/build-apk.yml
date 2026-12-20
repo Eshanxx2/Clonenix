@@ -1,0 +1,64 @@
+name: Build Clonenix APK
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'Clonenix.apk'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check signing secret
+        id: check
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_PASSWORD" ] || [ ! -f keystore/clonenix-release.p12.b64 ]; then
+            echo "Signing secret/keystore not available yet - skipping build."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-java@v4
+        if: steps.check.outputs.ready == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.check.outputs.ready == 'true'
+        with:
+          gradle-version: '8.7'
+      - name: Decode release keystore
+        if: steps.check.outputs.ready == 'true'
+        run: base64 -d keystore/clonenix-release.p12.b64 > keystore/clonenix-release.p12
+      - name: Build release APK (permanent signing)
+        if: steps.check.outputs.ready == 'true'
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: clonenix
+          KEY_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: gradle assembleRelease --stacktrace
+      - name: Rename APK
+        if: steps.check.outputs.ready == 'true'
+        run: cp app/build/outputs/apk/release/app-release.apk Clonenix.apk
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.ready == 'true'
+        with:
+          name: Clonenix-apk
+          path: Clonenix.apk
+      - name: Commit APK to repo (raw download link)
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Clonenix.apk
+          if git diff --cached --quiet; then
+            echo "APK unchanged, nothing to commit"
+          else
+            git commit -m "Update Clonenix.apk from CI build [skip ci]"
+            git push
+          fi
