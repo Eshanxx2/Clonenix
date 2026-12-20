@@ -10,10 +10,15 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -38,6 +43,7 @@ import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -58,7 +64,8 @@ public class MainActivity extends Activity {
 
     private static final String SWITCH_URL =
             "https://raw.githubusercontent.com/Eshanxx2/Clonenix/main/switch.json";
-    private static final String VERSION = "1.0.1";
+    private static final String VERSION = "1.1.0";
+    private static final int REQ_PICK_APK = 42;
 
     private static final int BG = Color.parseColor("#0C0F13");
     private static final int CARD = Color.parseColor("#171C22");
@@ -79,6 +86,13 @@ public class MainActivity extends Activity {
     private ProgressDialog progressDialog;
     private String pendingClonePkg;
     private String pendingCloneLabel;
+    private String pendingOrigPkg;
+    private String pendingCustomName;
+    private boolean showingClones = false;
+    private int sortMode = 0; // 0 name, 1 size desc, 2 size asc, 3 clones first
+    private Button clonesBtn;
+    private Button sortBtn;
+    private EditText searchBox;
 
     private static final class AppItem {
         String label, pkg;
@@ -96,6 +110,16 @@ public class MainActivity extends Activity {
             checkRemoteSwitch();
         } catch (Throwable t) {
             Toast.makeText(this, "Clonenix খুলতে সমস্যা হয়েছে", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Reflect installs/uninstalls done outside the app.
+        if (!allApps.isEmpty() && !cloning
+                && !prefs().getBoolean("remote_disabled", false)) {
+            loadApps();
         }
     }
 
@@ -141,6 +165,7 @@ public class MainActivity extends Activity {
         root.addView(sub);
 
         EditText search = new EditText(this);
+        searchBox = search;
         search.setHint("App খুঁজো… (Search apps)");
         search.setHintTextColor(MUTED);
         search.setTextColor(INK);
@@ -149,6 +174,31 @@ public class MainActivity extends Activity {
         search.setPadding(dp(14), dp(12), dp(14), dp(12));
         root.addView(search, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setPadding(0, dp(10), 0, 0);
+        Button apkBtn = smallBtn("📦 APK থেকে clone");
+        apkBtn.setOnClickListener(v -> pickApkFile());
+        clonesBtn = smallBtn("👥 আমার Clone");
+        clonesBtn.setOnClickListener(v -> {
+            showingClones = !showingClones;
+            refreshList();
+        });
+        sortBtn = smallBtn("⇅ নাম অনুযায়ী");
+        sortBtn.setOnClickListener(v -> {
+            sortMode = (sortMode + 1) % 4;
+            refreshList();
+        });
+        btnRow.addView(apkBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
+        LinearLayout.LayoutParams mid = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        mid.setMargins(dp(8), 0, dp(8), 0);
+        btnRow.addView(clonesBtn, mid);
+        btnRow.addView(sortBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(btnRow);
 
         statusView = text("App list লোড হচ্ছে…", 13, MUTED, false);
         statusView.setPadding(dp(2), dp(10), dp(2), dp(6));
@@ -180,9 +230,77 @@ public class MainActivity extends Activity {
         listView.setOnItemClickListener((parent, view, pos, id) -> {
             try {
                 AppItem item = adapter.getItem(pos);
-                if (item != null) showCloneDialog(item);
+                if (item != null) {
+                    if (item.isClone) showCloneActions(item);
+                    else showCloneDialog(item);
+                }
             } catch (Throwable ignored) {}
         });
+        listView.setOnItemLongClickListener((parent, view, pos, id) -> {
+            try {
+                AppItem item = adapter.getItem(pos);
+                if (item != null) showAppActions(item);
+            } catch (Throwable ignored) {}
+            return true;
+        });
+    }
+
+    private Button smallBtn(String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(12);
+        b.setTextColor(INK);
+        b.setAllCaps(false);
+        b.setBackground(rounded(CARD, 12));
+        b.setPadding(dp(6), dp(8), dp(6), dp(8));
+        return b;
+    }
+
+    private void refreshList() {
+        if (adapter == null) return;
+        adapter.filter(searchBox == null ? "" : searchBox.getText().toString());
+        int cloneCount = 0;
+        for (AppItem it : allApps) if (it.isClone) cloneCount++;
+        if (clonesBtn != null) {
+            clonesBtn.setText(showingClones
+                    ? "📱 সব app" : "👥 আমার Clone (" + cloneCount + ")");
+            clonesBtn.setTextColor(showingClones ? ACCENT : INK);
+        }
+        if (sortBtn != null) {
+            sortBtn.setText(sortMode == 0 ? "⇅ নাম অনুযায়ী"
+                    : sortMode == 1 ? "⇅ বড় আগে"
+                    : sortMode == 2 ? "⇅ ছোট আগে" : "⇅ Clone আগে");
+        }
+        if (statusView != null && !allApps.isEmpty()) {
+            long free = freeBytes(getCacheDir());
+            statusView.setText(showingClones
+                    ? cloneCount + "টা clone আছে — tap করলে খোলা/uninstall করা যাবে"
+                    : allApps.size() + "টা app — যেটা clone করবে সেটায় tap করো"
+                            + (free > 0 ? " • খালি জায়গা " + fmtSize(free) : ""));
+        }
+    }
+
+    /** How many clones of this original app already exist. */
+    private int countClonesOf(String origPkg, String label) {
+        int n = 0;
+        for (String key : prefs().getAll().keySet()) {
+            if (!key.startsWith("clonemeta:")) continue;
+            String meta = prefs().getString(key, "");
+            String[] parts = meta.split("\n", -1);
+            if (parts.length > 0 && parts[0].equals(origPkg)) n++;
+        }
+        if (n == 0) { // clones made by v1.0.x have no meta; match by label
+            for (AppItem it : allApps) {
+                if (it.isClone && it.label.equals(label)) n++;
+            }
+        }
+        return n;
+    }
+
+    private String cloneCustomName(String clonePkg) {
+        String meta = prefs().getString("clonemeta:" + clonePkg, "");
+        String[] parts = meta.split("\n", -1);
+        return parts.length > 2 ? parts[2] : "";
     }
 
     private void showDisabled(String msg) {
@@ -285,9 +403,7 @@ public class MainActivity extends Activity {
             ui.post(() -> {
                 allApps.clear();
                 allApps.addAll(items);
-                adapter.filter("");
-                statusView.setText(items.size()
-                        + "টা app পাওয়া গেছে — যেটা clone করবে সেটায় tap করো");
+                refreshList();
             });
         }).start();
     }
@@ -312,11 +428,25 @@ public class MainActivity extends Activity {
             shown.clear();
             String needle = q == null ? "" : q.trim().toLowerCase(Locale.US);
             for (AppItem it : allApps) {
+                if (showingClones && !it.isClone) continue;
                 if (needle.isEmpty()
                         || it.label.toLowerCase(Locale.US).contains(needle)
                         || it.pkg.toLowerCase(Locale.US).contains(needle)) {
                     shown.add(it);
                 }
+            }
+            if (sortMode == 1) {
+                Collections.sort(shown, (a, b) -> Long.compare(b.size, a.size));
+            } else if (sortMode == 2) {
+                Collections.sort(shown, (a, b) -> Long.compare(a.size, b.size));
+            } else if (sortMode == 3) {
+                Collections.sort(shown, (a, b) -> {
+                    if (a.isClone != b.isClone) return a.isClone ? -1 : 1;
+                    return a.label.compareToIgnoreCase(b.label);
+                });
+            } else {
+                Collections.sort(shown, (a, b) ->
+                        a.label.compareToIgnoreCase(b.label));
             }
             notifyDataSetChanged();
         }
@@ -331,13 +461,14 @@ public class MainActivity extends Activity {
         public View getView(int pos, View convert, ViewGroup parent) {
             LinearLayout row;
             ImageView icon;
-            TextView name, meta;
+            TextView name, meta, arrow;
             if (convert instanceof LinearLayout) {
                 row = (LinearLayout) convert;
                 icon = (ImageView) row.getChildAt(0);
                 LinearLayout col = (LinearLayout) row.getChildAt(1);
                 name = (TextView) col.getChildAt(0);
                 meta = (TextView) col.getChildAt(1);
+                arrow = (TextView) row.getChildAt(2);
             } else {
                 row = new LinearLayout(MainActivity.this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
@@ -355,15 +486,20 @@ public class MainActivity extends Activity {
                 col.addView(meta);
                 row.addView(col, new LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                TextView arrow = text("Clone ›", 13, ACCENT, true);
+                arrow = text("Clone ›", 13, ACCENT, true);
                 row.addView(arrow);
             }
             AppItem it = getItem(pos);
             if (it != null) {
                 icon.setImageDrawable(it.icon);
-                name.setText(it.label + (it.isClone ? "  (clone)" : ""));
+                String custom = it.isClone ? cloneCustomName(it.pkg) : "";
+                name.setText(custom.isEmpty()
+                        ? it.label + (it.isClone ? "  (clone)" : "")
+                        : custom + "  (clone)");
                 meta.setText(it.pkg + " • " + fmtSize(it.size)
                         + (it.splits > 0 ? " • " + (it.splits + 1) + "টা অংশ (split)" : ""));
+                arrow.setText(it.isClone ? "খোলো ›" : "Clone ›");
+                arrow.setTextColor(it.isClone ? TEAL : ACCENT);
             }
             return row;
         }
@@ -377,23 +513,329 @@ public class MainActivity extends Activity {
                     Toast.LENGTH_SHORT).show();
             return;
         }
+        int existing = countClonesOf(item.pkg, item.label);
         String msg = item.label + "\n" + item.pkg + " • " + fmtSize(item.size)
                 + (item.splits > 0 ? " • split app (" + (item.splits + 1) + "টা অংশ)" : "")
+                + (existing > 0
+                        ? "\n\nএই app-এর আগেই " + existing + "টা clone আছে — "
+                                + "এটা হবে Clone " + (existing + 1)
+                        : "")
                 + "\n\nClone-টা পাশাপাশি install হবে, নিজের আলাদা data/login নিয়ে।"
+                + "\nনিচে clone-এর নিজের নাম দিতে পারো — home screen shortcut-এ "
+                + "ওই নামই দেখাবে।"
                 + "\n\n⚠️ জেনে রাখো:"
                 + "\n• Clone-এ Play Store থেকে update আসবে না"
                 + "\n• কিছু app-এ Google login / Play Integrity কাজ নাও করতে পারে"
-                + " (banking app-এ সাধারণত clone চলে না)"
-                + "\n• Clone-এর নাম/icon আসলটার মতোই থাকবে";
+                + " (banking app-এ সাধারণত clone চলে না)";
+        EditText nameBox = new EditText(this);
+        nameBox.setText(item.label + " " + (existing + 2));
+        nameBox.setSelectAllOnFocus(true);
+        nameBox.setSingleLine(true);
+        nameBox.setHint("Clone-এর নাম");
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(20), dp(8), dp(20), 0);
+        wrap.addView(nameBox);
         new AlertDialog.Builder(this)
-                .setTitle("👥 Clone করবে?")
+                .setTitle(existing > 0 ? "👥 আরেকটা clone করবে?" : "👥 Clone করবে?")
                 .setMessage(msg)
-                .setPositiveButton("Clone করো", (d, w) -> startClone(item))
+                .setView(wrap)
+                .setPositiveButton("Clone করো", (d, w) -> {
+                    String custom = nameBox.getText().toString().trim();
+                    startClone(item, custom);
+                })
                 .setNegativeButton("বাদ দাও", null)
                 .show();
     }
 
-    private void startClone(AppItem item) {
+    /** Actions for an existing clone: open / shortcut / info / uninstall. */
+    private void showCloneActions(AppItem item) {
+        String custom = cloneCustomName(item.pkg);
+        String title = custom.isEmpty() ? item.label + " (clone)" : custom;
+        String[] options = {"▶️ Clone খোলো", "📌 Home screen-এ shortcut বানাও",
+                "ℹ️ App info", "🗑️ Clone uninstall করো"};
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(options, (d, w) -> {
+                    try {
+                        if (w == 0) openApp(item.pkg);
+                        else if (w == 1) askShortcutName(item);
+                        else if (w == 2) openAppInfo(item.pkg);
+                        else uninstallApp(item);
+                    } catch (Throwable t) {
+                        Toast.makeText(this, "কাজটা করা গেল না",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("বাদ দাও", null)
+                .show();
+    }
+
+    /** Long-press actions for any app. */
+    private void showAppActions(AppItem item) {
+        String[] options = item.isClone
+                ? new String[]{"▶️ খোলো", "📌 Shortcut বানাও", "ℹ️ App info",
+                        "🗑️ Uninstall করো"}
+                : new String[]{"👥 Clone করো", "▶️ খোলো", "ℹ️ App info"};
+        new AlertDialog.Builder(this)
+                .setTitle(item.label)
+                .setItems(options, (d, w) -> {
+                    try {
+                        if (item.isClone) {
+                            if (w == 0) openApp(item.pkg);
+                            else if (w == 1) askShortcutName(item);
+                            else if (w == 2) openAppInfo(item.pkg);
+                            else uninstallApp(item);
+                        } else {
+                            if (w == 0) showCloneDialog(item);
+                            else if (w == 1) openApp(item.pkg);
+                            else openAppInfo(item.pkg);
+                        }
+                    } catch (Throwable t) {
+                        Toast.makeText(this, "কাজটা করা গেল না",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("বাদ দাও", null)
+                .show();
+    }
+
+    private void openApp(String pkg) {
+        Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+        if (launch != null) startActivity(launch);
+        else Toast.makeText(this, "App-টা home screen থেকে খোলো",
+                Toast.LENGTH_SHORT).show();
+    }
+
+    private void openAppInfo(String pkg) {
+        Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + pkg));
+        startActivity(i);
+    }
+
+    private void uninstallApp(AppItem item) {
+        new AlertDialog.Builder(this)
+                .setTitle("🗑️ Uninstall করবে?")
+                .setMessage(item.label + " clone-টা মুছে যাবে, ওর data-ও যাবে। "
+                        + "আসল app-এর কিছু হবে না।")
+                .setPositiveButton("Uninstall", (d, w) -> {
+                    try {
+                        Intent i = new Intent(Intent.ACTION_DELETE,
+                                Uri.parse("package:" + item.pkg));
+                        startActivity(i);
+                    } catch (Throwable t) {
+                        Toast.makeText(this, "Uninstall খোলা গেল না",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("বাদ দাও", null)
+                .show();
+    }
+
+    private void askShortcutName(AppItem item) {
+        String custom = cloneCustomName(item.pkg);
+        EditText nameBox = new EditText(this);
+        nameBox.setText(custom.isEmpty() ? item.label + " 2" : custom);
+        nameBox.setSelectAllOnFocus(true);
+        nameBox.setSingleLine(true);
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(20), dp(8), dp(20), 0);
+        wrap.addView(nameBox);
+        new AlertDialog.Builder(this)
+                .setTitle("📌 Shortcut-এর নাম")
+                .setMessage("Home screen-এ এই নামেই clone-টা দেখাবে, "
+                        + "আসল app থেকে আলাদা করে চেনা যাবে।")
+                .setView(wrap)
+                .setPositiveButton("Shortcut বানাও", (d, w) ->
+                        pinShortcut(item.pkg, item.label,
+                                nameBox.getText().toString().trim()))
+                .setNegativeButton("বাদ দাও", null)
+                .show();
+    }
+
+    private void pinShortcut(String pkg, String label, String customName) {
+        try {
+            String name = customName == null || customName.isEmpty()
+                    ? label + " 2" : customName;
+            // Remember the chosen name for the My Clones list too.
+            String meta = prefs().getString("clonemeta:" + pkg, "");
+            String[] parts = meta.split("\n", -1);
+            String orig = parts.length > 0 ? parts[0] : "";
+            prefs().edit().putString("clonemeta:" + pkg,
+                    orig + "\n" + label + "\n" + name + "\n"
+                            + System.currentTimeMillis()).apply();
+            refreshList();
+            ShortcutManager sm = getSystemService(ShortcutManager.class);
+            Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+            if (sm == null || launch == null || !sm.isRequestPinShortcutSupported()) {
+                Toast.makeText(this, "এই launcher-এ shortcut বানানো যাচ্ছে না",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
+            launch.setAction(Intent.ACTION_MAIN);
+            ShortcutInfo.Builder b = new ShortcutInfo.Builder(this, "clone-" + pkg)
+                    .setShortLabel(name)
+                    .setLongLabel(name)
+                    .setIntent(launch);
+            try {
+                Drawable d = getPackageManager().getApplicationIcon(pkg);
+                Bitmap bmp = drawableToBitmap(d);
+                if (bmp != null) b.setIcon(Icon.createWithBitmap(bmp));
+            } catch (Throwable ignored) {}
+            boolean ok = sm.requestPinShortcut(b.build(), null);
+            Toast.makeText(this, ok
+                    ? "Shortcut বানানোর confirm চাইবে — Allow করো"
+                    : "Shortcut বানানো গেল না", Toast.LENGTH_LONG).show();
+        } catch (Throwable t) {
+            Toast.makeText(this, "Shortcut বানানো গেল না", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private Bitmap drawableToBitmap(Drawable d) {
+        try {
+            int w = Math.max(1, d.getIntrinsicWidth());
+            int h = Math.max(1, d.getIntrinsicHeight());
+            if (w > 512) w = 512;
+            if (h > 512) h = 512;
+            Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bmp);
+            d.setBounds(0, 0, canvas.getWidth(), canvas.getHeight());
+            d.draw(canvas);
+            return bmp;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    // ------------------------------------------------- clone from APK
+
+    private void pickApkFile() {
+        if (cloning) {
+            Toast.makeText(this, "একটা clone চলছে, একটু অপেক্ষা করো",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                    "application/vnd.android.package-archive",
+                    "application/octet-stream"});
+            startActivityForResult(i, REQ_PICK_APK);
+        } catch (Throwable t) {
+            Toast.makeText(this, "File picker খোলা গেল না",
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_PICK_APK || resultCode != RESULT_OK
+                || data == null || data.getData() == null) return;
+        final Uri uri = data.getData();
+        Toast.makeText(this, "APK পড়ছি…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                File dir = new File(getCacheDir(), "import");
+                deleteRecursively(dir);
+                if (!dir.mkdirs()) throw new Exception("folder");
+                File apk = new File(dir, "import.apk");
+                long copied = 0;
+                try (InputStream in = getContentResolver().openInputStream(uri);
+                     OutputStream out = new FileOutputStream(apk)) {
+                    if (in == null) throw new Exception("read");
+                    byte[] buf = new byte[1 << 16];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        copied += n;
+                        if (copied > 2L * 1024 * 1024 * 1024) {
+                            throw new Exception("too big");
+                        }
+                    }
+                }
+                android.content.pm.PackageInfo pi = getPackageManager()
+                        .getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+                if (pi == null || pi.applicationInfo == null) {
+                    throw new Exception("not apk");
+                }
+                pi.applicationInfo.sourceDir = apk.getAbsolutePath();
+                pi.applicationInfo.publicSourceDir = apk.getAbsolutePath();
+                CharSequence lbl = getPackageManager()
+                        .getApplicationLabel(pi.applicationInfo);
+                final String label = lbl == null ? pi.packageName : lbl.toString();
+                final String pkg = pi.packageName;
+                final long size = apk.length();
+                ui.post(() -> showApkCloneDialog(apk, pkg, label, size));
+            } catch (Throwable t) {
+                ui.post(() -> showError("এই ফাইলটা APK হিসেবে পড়া গেল না। "
+                        + "ঠিক .apk ফাইল বেছে নাও।"));
+            }
+        }).start();
+    }
+
+    private void showApkCloneDialog(File apk, String pkg, String label, long size) {
+        if (pkg.equals(getPackageName())) {
+            showError("এটা Clonenix-এর নিজের APK — এটা clone করার দরকার নেই।");
+            return;
+        }
+        int existing = countClonesOf(pkg, label);
+        EditText nameBox = new EditText(this);
+        nameBox.setText(label + " " + (existing + 2));
+        nameBox.setSelectAllOnFocus(true);
+        nameBox.setSingleLine(true);
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(20), dp(8), dp(20), 0);
+        wrap.addView(nameBox);
+        new AlertDialog.Builder(this)
+                .setTitle("📦 APK থেকে clone?")
+                .setMessage(label + "\n" + pkg + " • " + fmtSize(size)
+                        + (isInstalled(pkg)
+                                ? "\n\nআসল app-টা ফোনে আছে — clone পাশাপাশি বসবে।"
+                                : "\n\nআসল app ফোনে নেই — শুধু clone-টাই install হবে।")
+                        + "\n\n⚠️ Split (.apks/.xapk) app হলে একটা APK দিয়ে "
+                        + "install নাও হতে পারে; সেক্ষেত্রে আসল app install করে "
+                        + "list থেকে clone করো।")
+                .setView(wrap)
+                .setPositiveButton("Clone করো", (d, w) -> {
+                    List<File> sources = new ArrayList<>();
+                    sources.add(apk);
+                    startCloneInternal(pkg, label,
+                            nameBox.getText().toString().trim(), sources);
+                })
+                .setNegativeButton("বাদ দাও", null)
+                .show();
+    }
+
+    private void startClone(AppItem item, String customName) {
+        // Resolve installed APK + splits, then run the shared engine path.
+        List<File> sources = new ArrayList<>();
+        try {
+            ApplicationInfo ai = getPackageManager()
+                    .getApplicationInfo(item.pkg, 0);
+            sources.add(new File(ai.sourceDir));
+            if (ai.splitSourceDirs != null) {
+                for (String sp : ai.splitSourceDirs) sources.add(new File(sp));
+            }
+        } catch (Throwable t) {
+            showError("App-এর ফাইল পাওয়া যাচ্ছে না — list refresh করে আবার চেষ্টা করো।");
+            return;
+        }
+        startCloneInternal(item.pkg, item.label, customName, sources);
+    }
+
+    private void startCloneInternal(final String origPkg, final String label,
+                                    final String customName,
+                                    final List<File> sources) {
+        if (cloning) {
+            Toast.makeText(this, "একটা clone চলছে, একটু অপেক্ষা করো",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
         // Install permission first, so we never build a clone we cannot install.
         if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
             new AlertDialog.Builder(this)
@@ -421,7 +863,7 @@ public class MainActivity extends Activity {
         cancelClone = false;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         progressDialog = new ProgressDialog(this);
-        progressDialog.setTitle(item.label + " clone হচ্ছে…");
+        progressDialog.setTitle(label + " clone হচ্ছে…");
         progressDialog.setMessage("শুরু হচ্ছে…");
         progressDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
         progressDialog.setMax(100);
@@ -435,13 +877,6 @@ public class MainActivity extends Activity {
             List<File> signedFiles = new ArrayList<>();
             String newPkg = null;
             try {
-                ApplicationInfo ai = getPackageManager()
-                        .getApplicationInfo(item.pkg, 0);
-                List<File> sources = new ArrayList<>();
-                sources.add(new File(ai.sourceDir));
-                if (ai.splitSourceDirs != null) {
-                    for (String s : ai.splitSourceDirs) sources.add(new File(s));
-                }
                 long total = 0;
                 for (File f : sources) {
                     if (!f.isFile()) throw new CloneEngine.CloneException(
@@ -459,7 +894,7 @@ public class MainActivity extends Activity {
                 CloneEngine.CloneKey key = CloneEngine.loadOrCreateKey(
                         new File(getFilesDir(), "keys"));
                 List<String> candidates =
-                        CloneEngine.candidatePackages(item.pkg, 40);
+                        CloneEngine.candidatePackages(origPkg, 60);
                 CloneEngine.CloneException lastRetry = null;
 
                 for (String cand : candidates) {
@@ -481,7 +916,7 @@ public class MainActivity extends Activity {
                             File unsigned = new File(dir, "part" + i + "-unsigned.apk");
                             final int partNo = i + 1;
                             sets = CloneEngine.cloneOneApk(src, unsigned,
-                                    item.pkg, cand, sets,
+                                    origPkg, cand, sets,
                                     (pct, stage) -> showProgress(pct,
                                             stage + " (" + partNo + "/"
                                                     + sources.size() + ")"),
@@ -508,7 +943,9 @@ public class MainActivity extends Activity {
                 }
                 showProgress(85, "Install-এর জন্য তৈরি…");
                 pendingClonePkg = newPkg;
-                pendingCloneLabel = item.label;
+                pendingCloneLabel = label;
+                pendingOrigPkg = origPkg;
+                pendingCustomName = customName;
                 installSession(signedFiles, newPkg);
                 // Result arrives via InstallReceiver; keep dialog until then.
                 showProgress(95, "Install confirm করো…");
@@ -626,6 +1063,12 @@ public class MainActivity extends Activity {
                     prefs().edit()
                             .putString("clone:" + pendingClonePkg,
                                     pendingCloneLabel)
+                            .putString("clonemeta:" + pendingClonePkg,
+                                    (pendingOrigPkg == null ? "" : pendingOrigPkg)
+                                            + "\n" + pendingCloneLabel
+                                            + "\n" + (pendingCustomName == null
+                                                    ? "" : pendingCustomName)
+                                            + "\n" + System.currentTimeMillis())
                             .apply();
                     loadApps();
                     showCloneSuccess();
@@ -680,27 +1123,20 @@ public class MainActivity extends Activity {
 
     private void showCloneSuccess() {
         String label = pendingCloneLabel == null ? "App" : pendingCloneLabel;
-        String pkg = pendingClonePkg;
+        String custom = pendingCustomName == null || pendingCustomName.isEmpty()
+                ? label + " 2" : pendingCustomName;
+        final String pkg = pendingClonePkg;
         AlertDialog.Builder b = new AlertDialog.Builder(this)
                 .setTitle("✅ Clone তৈরি!")
-                .setMessage(label + "-এর দ্বিতীয় copy install হয়ে গেছে।\n"
-                        + "নাম/icon আসলটার মতোই — home screen-এ দুটো দেখবে। "
-                        + "নতুনটায় আলাদা account দিয়ে login করো।")
+                .setMessage(custom + " install হয়ে গেছে।\n"
+                        + "Home screen-এ নাম/icon আসলটার মতোই দেখাতে পারে — "
+                        + "\"" + custom + "\" নামে shortcut বানিয়ে নিলে "
+                        + "আলাদা করে চেনা যাবে। নতুনটায় আলাদা account দিয়ে login করো।")
                 .setNegativeButton("ঠিক আছে", null);
         if (pkg != null) {
-            b.setPositiveButton("Clone খোলো", (d, w) -> {
-                try {
-                    Intent launch = getPackageManager()
-                            .getLaunchIntentForPackage(pkg);
-                    if (launch != null) startActivity(launch);
-                    else Toast.makeText(this,
-                            "Clone-টা home screen থেকে খোলো",
-                            Toast.LENGTH_SHORT).show();
-                } catch (Throwable t) {
-                    Toast.makeText(this, "Clone খোলা গেল না",
-                            Toast.LENGTH_SHORT).show();
-                }
-            });
+            b.setPositiveButton("Clone খোলো", (d, w) -> openApp(pkg));
+            b.setNeutralButton("📌 Shortcut বানাও", (d, w) ->
+                    pinShortcut(pkg, label, custom));
         }
         b.show();
     }
