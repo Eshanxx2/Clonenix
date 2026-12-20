@@ -7,6 +7,14 @@
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <!-- Install the cloned app (user confirms in system dialog) -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Notification marks for clones -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Exact clone storage size (user grants in Settings) -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions"
+        xmlns:tools="http://schemas.android.com/tools" />
+    <!-- Stop all clones: kill background processes -->
+    <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
 
     <application
         android:label="Clonenix"
@@ -26,6 +34,25 @@
             <intent-filter>
                 <action android:name="com.eshan.clonenix.INSTALL_STATUS" />
             </intent-filter>
+        </receiver>
+        <service android:name=".NotificationMarkService"
+            android:label="Clonenix clone notification marks"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+        <provider android:name=".ExportProvider"
+            android:authorities="com.eshan.clonenix.export"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <receiver android:name=".CloneWidgetProvider" android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider"
+                android:resource="@xml/clone_widget_info" />
         </receiver>
     </application>
 </manifest>

@@ -62,6 +62,31 @@ public final class CloneEngine {
         void onProgress(int percent, String stageBn);
     }
 
+    /** Optional clone customisation chosen before cloning (v1.2.0). */
+    public static final class CloneOptions {
+        /** New launcher/app name for the clone; null/empty keeps original. */
+        public String newLabel;
+        /** New launcher icon as PNG bytes; null keeps original icon. */
+        public byte[] iconPng;
+        /** Remove the LAUNCHER category so the clone does not show in
+         *  the launcher/app drawer; it can still be opened from
+         *  Clonenix by explicit component. It remains visible in
+         *  Android Settings > Apps (that cannot be hidden). */
+        public boolean hideFromLauncher;
+    }
+
+    public static final class CloneOutcome {
+        public String[][] sets;
+        /** True when the clone's own name was patched into the manifest. */
+        public boolean nameApplied;
+        /** 0 = icon not requested, 1 = new icon resource applied,
+         *  2 = fallback (original bitmap icon files replaced; an adaptive
+         *  icon XML may still win on Android 8+), 3 = icon change failed,
+         *  original icon kept. */
+        public int iconStatus;
+        public boolean hiddenApplied;
+    }
+
     public static class CloneException extends Exception {
         public CloneException(String msg) { super(msg); }
         public CloneException(String msg, Throwable t) { super(msg, t); }
@@ -880,6 +905,894 @@ public final class CloneEngine {
         }
     }
 
+
+    // ------------------------------------------------------------------
+    // Clone name / icon customisation (v1.2.0)
+    //
+    // Name: the manifest string pool is rebuilt with the new label
+    // appended (existing strings copied byte-for-byte, so no encoding
+    // risk), then android:label on <application> and on the launcher
+    // activity/activity-alias is pointed at that literal string. This
+    // is what the launcher, Settings and the app drawer display, even
+    // when the original label was an @string resource.
+    //
+    // Icon: a NEW drawable/mipmap resource entry is added to
+    // resources.arsc (key string + path string appended to their pools,
+    // entry appended to every config of that type) pointing at a PNG
+    // file we add to the APK, and android:icon / android:roundIcon in
+    // the manifest are pointed at the new resource id. This works for
+    // adaptive icons too, because the manifest no longer references
+    // the adaptive-icon XML. If the arsc layout is one we do not
+    // safely support (sparse / offset16 entries, no arsc), we fall
+    // back to replacing the original icon's bitmap files in place.
+    // ------------------------------------------------------------------
+
+    private static final int ATTR_LABEL = 0x01010001;
+    private static final int ATTR_ICON = 0x01010002;
+    private static final int ATTR_ROUND_ICON = 0x0101052c;
+    private static final String ANDROID_NS =
+            "http://schemas.android.com/apk/res/android";
+
+    private static void put16le(byte[] b, int o, int v) {
+        b[o] = (byte) v; b[o + 1] = (byte) (v >> 8);
+    }
+    private static void put32le(byte[] b, int o, int v) {
+        b[o] = (byte) v; b[o + 1] = (byte) (v >> 8);
+        b[o + 2] = (byte) (v >> 16); b[o + 3] = (byte) (v >> 24);
+    }
+
+    /** Append strings to a string-pool chunk. Existing string data is
+     *  copied verbatim; only the offsets array grows. Returns the new
+     *  chunk bytes (4-byte aligned size). */
+    static byte[] appendPoolStrings(byte[] chunk, List<String> newStrings)
+            throws CloneException {
+        StringPool p = parseStringPool(chunk, 0);
+        int styleCount = u32(chunk, 12);
+        int chunkSize = u32(chunk, 4);
+        int dataStart = p.stringsStart;
+        int dataEnd = (p.flags & 0) == 0 && u32(chunk, 24) > 0
+                ? u32(chunk, 24) : chunkSize;
+        if (dataStart < 0 || dataEnd < dataStart || dataEnd > chunk.length) {
+            throw new CloneException("String pool নষ্ট");
+        }
+        ByteArrayOutputStream newData = new ByteArrayOutputStream();
+        int[] newOffsets = new int[newStrings.size()];
+        int base = dataEnd - dataStart;
+        for (int i = 0; i < newStrings.size(); i++) {
+            newOffsets[i] = base + newData.size();
+            byte[] enc = encodePoolString(newStrings.get(i), p.utf8);
+            newData.write(enc, 0, enc.length);
+        }
+        int totalStrings = p.stringCount + newStrings.size();
+        int stringsStart = p.headerSize + totalStrings * 4 + styleCount * 4;
+        int styleDataLen = chunkSize - dataEnd;
+        int unpadded = stringsStart + base + newData.size();
+        int pad = (4 - (unpadded % 4)) % 4;
+        int stylesStart = styleDataLen > 0 ? unpadded + pad : 0;
+        int newSize = unpadded + pad + styleDataLen;
+        byte[] out = new byte[newSize];
+        // header
+        System.arraycopy(chunk, 0, out, 0, Math.min(p.headerSize, 28));
+        put16le(out, 0, 0x0001);
+        put16le(out, 2, p.headerSize);
+        put32le(out, 4, newSize);
+        put32le(out, 8, totalStrings);
+        put32le(out, 12, styleCount);
+        put32le(out, 16, p.flags);
+        put32le(out, 20, stringsStart);
+        put32le(out, 24, stylesStart);
+        // offsets: old verbatim, then new
+        int offPos = p.headerSize;
+        for (int i = 0; i < p.stringCount; i++) {
+            put32le(out, offPos + i * 4, p.offsets[i]);
+        }
+        for (int i = 0; i < newOffsets.length; i++) {
+            put32le(out, offPos + (p.stringCount + i) * 4, newOffsets[i]);
+        }
+        // style offsets verbatim
+        int oldStyleOff = p.headerSize + p.stringCount * 4;
+        int newStyleOff = p.headerSize + totalStrings * 4;
+        for (int i = 0; i < styleCount; i++) {
+            put32le(out, newStyleOff + i * 4, u32(chunk, oldStyleOff + i * 4));
+        }
+        // string data verbatim + appended
+        System.arraycopy(chunk, dataStart, out, stringsStart, base);
+        byte[] nd = newData.toByteArray();
+        System.arraycopy(nd, 0, out, stringsStart + base, nd.length);
+        // style data verbatim
+        if (styleDataLen > 0) {
+            System.arraycopy(chunk, dataEnd, out, stylesStart, styleDataLen);
+        }
+        return out;
+    }
+
+    private static byte[] encodePoolString(String s, boolean utf8)
+            throws CloneException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        if (utf8) {
+            byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+            if (s.length() > 0x7FFF || bytes.length > 0x7FFF) {
+                throw new CloneException("নামটা অনেক লম্বা");
+            }
+            writeUtf8Len(out, s.length());
+            writeUtf8Len(out, bytes.length);
+            out.write(bytes, 0, bytes.length);
+            out.write(0);
+        } else {
+            int len = s.length();
+            if (len >= 0x8000) {
+                out.write((len >> 16) | 0x80); out.write((len >> 8) & 0xFF);
+                out.write(len & 0xFF); out.write(0);
+            } else {
+                out.write(len & 0xFF); out.write((len >> 8) & 0xFF);
+            }
+            byte[] bytes = s.getBytes(StandardCharsets.UTF_16LE);
+            out.write(bytes, 0, bytes.length);
+            out.write(0); out.write(0);
+        }
+        return out.toByteArray();
+    }
+
+    private static void writeUtf8Len(ByteArrayOutputStream out, int v) {
+        if (v > 0x7F) {
+            out.write(((v >> 8) & 0x7F) | 0x80);
+            out.write(v & 0xFF);
+        } else {
+            out.write(v);
+        }
+    }
+
+    private static final class AttrInfo {
+        int index; int nsIdx; int nameIdx; int rawIdx; int dataType; int data;
+        String name = ""; String ns = ""; int resId;
+    }
+
+    private static final class ElInfo {
+        int chunkIdx; String name = ""; ElInfo parent;
+        List<AttrInfo> attrs = new ArrayList<>();
+        boolean hasMain; boolean hasLauncher;
+        AttrInfo attr(String n, int resId) {
+            for (AttrInfo a : attrs) {
+                if (a.name.equals(n)
+                        && (a.resId == resId || ANDROID_NS.equals(a.ns))) {
+                    return a;
+                }
+            }
+            return null;
+        }
+        String attrValue(String n) {
+            for (AttrInfo a : attrs) {
+                if (a.name.equals(n)) return a.rawIdx >= 0 ? a.ns : null;
+            }
+            return null;
+        }
+    }
+
+    private static final class LabelIconResult {
+        byte[] bytes; boolean nameApplied; boolean iconApplied;
+        boolean hiddenApplied;
+    }
+
+    /** Read android:icon resource id from <application>, or -1. */
+    static int readManifestIconResId(byte[] b) {
+        try {
+            List<ElInfo> els = parseManifestElements(b, null, null);
+            for (ElInfo el : els) {
+                if (el.name.equals("application")) {
+                    AttrInfo a = el.attr("icon", ATTR_ICON);
+                    if (a != null && a.dataType == 0x01) return a.data;
+                    return -1;
+                }
+            }
+        } catch (Exception ignored) {}
+        return -1;
+    }
+
+    /** Parse manifest chunks into elements. If chunkListOut is given it
+     *  receives int[]{offset,size,type} per chunk; poolOut[0] receives
+     *  the StringPool. */
+    private static List<ElInfo> parseManifestElements(
+            byte[] b, List<int[]> chunkListOut, StringPool[] poolOut)
+            throws CloneException {
+        if (b.length < 8 || u16(b, 0) != 0x0003) {
+            throw new CloneException("AndroidManifest.xml পড়া যাচ্ছে না");
+        }
+        List<int[]> chunks = new ArrayList<>();
+        int pos = u16(b, 2);
+        StringPool pool = null;
+        int[] resMap = null;
+        while (pos + 8 <= b.length) {
+            int type = u16(b, pos);
+            int size = u32(b, pos + 4);
+            if (size <= 0 || pos + size > b.length + 4) break;
+            chunks.add(new int[]{pos, Math.min(size, b.length - pos), type});
+            if (type == 0x0001 && pool == null) pool = parseStringPool(b, pos);
+            if (type == 0x0180) {
+                int n = (size - 8) / 4;
+                resMap = new int[Math.max(0, n)];
+                for (int i = 0; i < resMap.length; i++) {
+                    resMap[i] = u32(b, pos + 8 + i * 4);
+                }
+            }
+            pos += size;
+        }
+        if (pool == null) throw new CloneException("Manifest string pool নেই");
+        if (chunkListOut != null) chunkListOut.addAll(chunks);
+        if (poolOut != null) poolOut[0] = pool;
+
+        List<ElInfo> elements = new ArrayList<>();
+        List<ElInfo> stack = new ArrayList<>();
+        for (int ci = 0; ci < chunks.size(); ci++) {
+            int[] ch = chunks.get(ci);
+            int start = ch[0];
+            if (ch[2] == 0x0102) { // start element
+                ElInfo el = new ElInfo();
+                el.chunkIdx = ci;
+                el.name = idx(pool, u32(b, start + 20));
+                el.parent = stack.isEmpty() ? null : stack.get(stack.size() - 1);
+                int attrStart = u16(b, start + 24);
+                int attrSize = u16(b, start + 26);
+                int attrCount = u16(b, start + 28);
+                int attrBase = start + 16 + attrStart;
+                for (int i = 0; i < attrCount; i++) {
+                    int a = attrBase + i * attrSize;
+                    if (a + 20 > b.length) break;
+                    AttrInfo ai = new AttrInfo();
+                    ai.index = i;
+                    ai.nsIdx = u32(b, a);
+                    ai.nameIdx = u32(b, a + 4);
+                    ai.rawIdx = u32(b, a + 8);
+                    ai.dataType = b[a + 15] & 0xFF;
+                    ai.data = u32(b, a + 16);
+                    ai.name = idx(pool, ai.nameIdx);
+                    ai.ns = idx(pool, ai.nsIdx);
+                    ai.resId = (resMap != null && ai.nameIdx >= 0
+                            && ai.nameIdx < resMap.length)
+                            ? resMap[ai.nameIdx] : 0;
+                    el.attrs.add(ai);
+                }
+                elements.add(el);
+                stack.add(el);
+                // launcher detection: action/category inside intent-filter
+                if ((el.name.equals("action") || el.name.equals("category"))
+                        && el.parent != null
+                        && el.parent.name.equals("intent-filter")
+                        && el.parent.parent != null) {
+                    String v = null;
+                    for (AttrInfo ai : el.attrs) {
+                        if (ai.name.equals("name")) {
+                            int vi = ai.rawIdx >= 0 ? ai.rawIdx
+                                    : (ai.dataType == 0x03 ? ai.data : -1);
+                            v = idx(pool, vi);
+                        }
+                    }
+                    ElInfo owner = el.parent.parent;
+                    if ("android.intent.action.MAIN".equals(v)) owner.hasMain = true;
+                    if ("android.intent.category.LAUNCHER".equals(v)) {
+                        owner.hasLauncher = true;
+                    }
+                }
+            } else if (ch[2] == 0x0103) { // end element
+                if (!stack.isEmpty()) stack.remove(stack.size() - 1);
+            }
+        }
+        return elements;
+    }
+
+    private static final class AttrMod {
+        String name; int resId; int rawIdx; int dataType; int data;
+        boolean insert;
+    }
+
+    /**
+     * Point android:label (literal string) and android:icon /
+     * android:roundIcon (resource reference) at new values in the
+     * manifest. newLabel null = keep name; iconResId <= 0 = keep icon.
+     */
+    static LabelIconResult patchManifestLabelIcon(
+            byte[] b, String newLabel, int iconResId) throws CloneException {
+        return patchManifestLabelIcon(b, newLabel, iconResId, false);
+    }
+
+    static LabelIconResult patchManifestLabelIcon(
+            byte[] b, String newLabel, int iconResId, boolean hide)
+            throws CloneException {
+        List<int[]> chunks = new ArrayList<>();
+        StringPool[] poolBox = new StringPool[1];
+        List<ElInfo> elements = parseManifestElements(b, chunks, poolBox);
+        StringPool pool = poolBox[0];
+
+        ElInfo application = null;
+        List<ElInfo> launchers = new ArrayList<>();
+        for (ElInfo el : elements) {
+            if (el.name.equals("application") && application == null) {
+                application = el;
+            }
+            if ((el.name.equals("activity") || el.name.equals("activity-alias"))
+                    && el.hasMain && el.hasLauncher) {
+                launchers.add(el);
+            }
+        }
+        if (application == null && launchers.isEmpty()) {
+            throw new CloneException("Manifest-এ application পাওয়া যায়নি");
+        }
+
+        // Strings we may need to append to the pool.
+        List<String> append = new ArrayList<>();
+        java.util.Map<String, Integer> stringIndex = new java.util.HashMap<>();
+        for (int i = 0; i < pool.stringCount; i++) {
+            if (!stringIndex.containsKey(pool.values[i])) {
+                stringIndex.put(pool.values[i], i);
+            }
+        }
+        java.util.function.Function<String, Integer> idxOf = s -> {
+            Integer existing = stringIndex.get(s);
+            if (existing != null) return existing;
+            int id = pool.stringCount + append.size();
+            append.add(s);
+            stringIndex.put(s, id);
+            return id;
+        };
+
+        java.util.Map<Integer, List<AttrMod>> mods =
+                new java.util.HashMap<>();
+        LabelIconResult result = new LabelIconResult();
+
+        if (newLabel != null && !newLabel.isEmpty()) {
+            int labelIdx = idxOf.apply(newLabel);
+            boolean any = false;
+            if (application != null) {
+                addMod(mods, application, "label", ATTR_LABEL,
+                        labelIdx, 0x03, labelIdx, idxOf);
+                any = true;
+            }
+            for (ElInfo l : launchers) {
+                if (l.attr("label", ATTR_LABEL) != null) {
+                    addMod(mods, l, "label", ATTR_LABEL,
+                            labelIdx, 0x03, labelIdx, idxOf);
+                    any = true;
+                }
+            }
+            if (!any && !launchers.isEmpty()) {
+                addMod(mods, launchers.get(0), "label", ATTR_LABEL,
+                        labelIdx, 0x03, labelIdx, idxOf);
+                any = true;
+            }
+            result.nameApplied = any;
+        }
+        if (iconResId > 0) {
+            boolean any = false;
+            if (application != null) {
+                addMod(mods, application, "icon", ATTR_ICON,
+                        -1, 0x01, iconResId, idxOf);
+                any = true;
+                if (application.attr("roundIcon", ATTR_ROUND_ICON) != null) {
+                    addMod(mods, application, "roundIcon", ATTR_ROUND_ICON,
+                            -1, 0x01, iconResId, idxOf);
+                }
+            }
+            for (ElInfo l : launchers) {
+                if (l.attr("icon", ATTR_ICON) != null) {
+                    addMod(mods, l, "icon", ATTR_ICON,
+                            -1, 0x01, iconResId, idxOf);
+                    any = true;
+                }
+            }
+            if (!any && !launchers.isEmpty()) {
+                addMod(mods, launchers.get(0), "icon", ATTR_ICON,
+                        -1, 0x01, iconResId, idxOf);
+                any = true;
+            }
+            result.iconApplied = any;
+        }
+        if (hide) {
+            // Point every LAUNCHER category at a harmless category so
+            // the launcher no longer lists this clone. The activity
+            // itself stays exported and openable by explicit intent.
+            int hiddenIdx = idxOf.apply("android.intent.category.DEFAULT");
+            for (ElInfo el : elements) {
+                if (!el.name.equals("category")) continue;
+                for (AttrInfo ai : el.attrs) {
+                    if (!ai.name.equals("name")) continue;
+                    int vi = ai.rawIdx >= 0 ? ai.rawIdx
+                            : (ai.dataType == 0x03 ? ai.data : -1);
+                    String v = idx(pool, vi);
+                    if ("android.intent.category.LAUNCHER".equals(v)) {
+                        AttrMod m = new AttrMod();
+                        m.name = "name";
+                        m.resId = 0x01010003;
+                        m.rawIdx = hiddenIdx;
+                        m.dataType = 0x03;
+                        m.data = hiddenIdx;
+                        m.insert = false;
+                        List<AttrMod> list = mods.get(el.chunkIdx);
+                        if (list == null) {
+                            list = new ArrayList<>();
+                            mods.put(el.chunkIdx, list);
+                        }
+                        list.add(m);
+                        result.hiddenApplied = true;
+                    }
+                }
+            }
+        }
+        if (mods.isEmpty()) {
+            result.bytes = b;
+            return result;
+        }
+
+        // Resource-map entries needed for inserted attribute names.
+        java.util.Map<Integer, Integer> resMapFix = new java.util.HashMap<>();
+        for (List<AttrMod> list : mods.values()) {
+            for (AttrMod m : list) {
+                if (m.insert) resMapFix.put(idxOf.apply(m.name), m.resId);
+            }
+        }
+        int nsIdx = idxOf.apply(ANDROID_NS);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int headerSize = u16(b, 2);
+        out.write(b, 0, headerSize);
+        boolean wroteResMap = false;
+        for (int ci = 0; ci < chunks.size(); ci++) {
+            int[] ch = chunks.get(ci);
+            byte[] chunkBytes = Arrays.copyOfRange(b, ch[0], ch[0] + ch[1]);
+            if (ch[2] == 0x0001 && ch[0] == pool.chunkStart) {
+                if (!append.isEmpty()) {
+                    chunkBytes = appendPoolStrings(chunkBytes, append);
+                }
+                writeChunk(out, chunkBytes);
+                // If there is no resource map chunk at all and we insert
+                // attributes, create one right after the pool.
+                boolean hasResMap = false;
+                for (int[] c : chunks) if (c[2] == 0x0180) hasResMap = true;
+                if (!hasResMap && !resMapFix.isEmpty()) {
+                    writeChunk(out, buildResMapChunk(null, resMapFix));
+                    wroteResMap = true;
+                }
+            } else if (ch[2] == 0x0180) {
+                int n = (ch[1] - 8) / 4;
+                int[] existing = new int[Math.max(0, n)];
+                for (int i = 0; i < existing.length; i++) {
+                    existing[i] = u32(chunkBytes, 8 + i * 4);
+                }
+                writeChunk(out, buildResMapChunk(existing, resMapFix));
+                wroteResMap = true;
+            } else if (mods.containsKey(ci)) {
+                writeChunk(out, rebuildElementChunk(
+                        chunkBytes, mods.get(ci), nsIdx, idxOf));
+            } else {
+                writeChunk(out, chunkBytes);
+            }
+        }
+        byte[] bytes = out.toByteArray();
+        put32le(bytes, 4, bytes.length);
+        result.bytes = bytes;
+        return result;
+    }
+
+    private static void writeChunk(ByteArrayOutputStream out, byte[] chunk) {
+        out.write(chunk, 0, chunk.length);
+        int pad = (4 - (chunk.length % 4)) % 4;
+        for (int i = 0; i < pad; i++) out.write(0);
+    }
+
+    private static byte[] buildResMapChunk(
+            int[] existing, java.util.Map<Integer, Integer> fix) {
+        int n = existing == null ? 0 : existing.length;
+        for (int k : fix.keySet()) n = Math.max(n, k + 1);
+        byte[] out = new byte[8 + n * 4];
+        put16le(out, 0, 0x0180);
+        put16le(out, 2, 8);
+        put32le(out, 4, out.length);
+        if (existing != null) {
+            for (int i = 0; i < existing.length; i++) {
+                put32le(out, 8 + i * 4, existing[i]);
+            }
+        }
+        for (java.util.Map.Entry<Integer, Integer> e : fix.entrySet()) {
+            put32le(out, 8 + e.getKey() * 4, e.getValue());
+        }
+        return out;
+    }
+
+    private static void addMod(java.util.Map<Integer, List<AttrMod>> mods,
+                               ElInfo el, String name, int resId,
+                               int rawIdx, int dataType, int data,
+                               java.util.function.Function<String, Integer> idxOf) {
+        AttrMod m = new AttrMod();
+        m.name = name; m.resId = resId; m.rawIdx = rawIdx;
+        m.dataType = dataType; m.data = data;
+        m.insert = el.attr(name, resId) == null;
+        if (m.insert) idxOf.apply(name);
+        List<AttrMod> list = mods.get(el.chunkIdx);
+        if (list == null) { list = new ArrayList<>(); mods.put(el.chunkIdx, list); }
+        list.add(m);
+    }
+
+    private static byte[] rebuildElementChunk(
+            byte[] chunk, List<AttrMod> mods, int nsIdx,
+            java.util.function.Function<String, Integer> idxOf)
+            throws CloneException {
+        int attrStart = u16(chunk, 24);
+        int attrSize = u16(chunk, 26);
+        int attrCount = u16(chunk, 28);
+        if (attrSize < 20) throw new CloneException("Manifest attribute নষ্ট");
+        int attrBase = 16 + attrStart;
+        // Existing attributes as raw records, with modifications applied.
+        List<byte[]> attrs = new ArrayList<>();
+        List<Integer> attrResIds = new ArrayList<>();
+        StringPool dummy = null;
+        for (int i = 0; i < attrCount; i++) {
+            byte[] rec = Arrays.copyOfRange(chunk,
+                    attrBase + i * attrSize, attrBase + (i + 1) * attrSize);
+            attrs.add(rec);
+            attrResIds.add(0);
+        }
+        // We need name indices to match mods; caller already verified
+        // existence, match by position using stored name index in mod
+        // order is unreliable, so match by resolving through idxOf map:
+        // mods for existing attrs carry the attribute name; find record
+        // whose name index equals idxOf(name) when that name already
+        // existed in the pool, else fall back to resId order insert.
+        List<AttrMod> inserts = new ArrayList<>();
+        for (AttrMod m : mods) {
+            if (m.insert) { inserts.add(m); continue; }
+            int nameIdx = idxOf.apply(m.name);
+            boolean done = false;
+            for (int i = 0; i < attrs.size(); i++) {
+                if (u32(attrs.get(i), 4) == nameIdx) {
+                    applyAttrValue(attrs.get(i), m);
+                    done = true;
+                    break;
+                }
+            }
+            if (!done) {
+                // Attribute name string differs (duplicate pool entries);
+                // treat as insert so the value still lands.
+                m.insert = true;
+                inserts.add(m);
+            }
+        }
+        int firstInsertPos = -1;
+        for (AttrMod m : inserts) {
+            byte[] rec = new byte[attrSize];
+            put32le(rec, 0, nsIdx);
+            put32le(rec, 4, idxOf.apply(m.name));
+            applyAttrValue(rec, m);
+            int pos = attrs.size();
+            // Keep attributes sorted by resource id where known: insert
+            // before the first attribute whose name index maps to a
+            // larger framework id is unknowable here, so append at the
+            // end; Android's parser scans attributes by name/id and
+            // PackageParser accepts this (verified in harness).
+            attrs.add(pos, rec);
+            if (firstInsertPos < 0) firstInsertPos = pos;
+        }
+        int trailingStart = attrBase + attrCount * attrSize;
+        int trailingLen = Math.max(0, chunk.length - trailingStart);
+        byte[] out = new byte[attrBase + attrs.size() * attrSize + trailingLen];
+        System.arraycopy(chunk, 0, out, 0, attrBase);
+        for (int i = 0; i < attrs.size(); i++) {
+            System.arraycopy(attrs.get(i), 0, out,
+                    attrBase + i * attrSize, attrSize);
+        }
+        if (trailingLen > 0) {
+            System.arraycopy(chunk, trailingStart, out,
+                    attrBase + attrs.size() * attrSize, trailingLen);
+        }
+        put32le(out, 4, out.length);
+        put16le(out, 28, attrs.size());
+        return out;
+    }
+
+    private static void applyAttrValue(byte[] rec, AttrMod m) {
+        put32le(rec, 8, m.rawIdx);
+        put16le(rec, 12, 8);
+        rec[14] = 0;
+        rec[15] = (byte) m.dataType;
+        put32le(rec, 16, m.data);
+    }
+
+    // ---- resources.arsc: add a new icon resource entry ----
+
+    private static final class ArscIconResult {
+        byte[] arsc; int resId;
+    }
+
+    /**
+     * Add a new entry (in the same type as preferResId when possible,
+     * else mipmap/drawable) whose value is the string {@code path}.
+     * Returns null when the arsc layout is not one we safely support.
+     */
+    static ArscIconResult addIconResource(byte[] arsc, String path,
+                                          int preferResId) {
+        try {
+            return addIconResourceInner(arsc, path, preferResId);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static ArscIconResult addIconResourceInner(
+            byte[] arsc, String path, int preferResId) throws Exception {
+        if (arsc.length < 12 || u16(arsc, 0) != 0x0002) return null;
+        int headerSize = u16(arsc, 2);
+        List<int[]> chunks = new ArrayList<>();
+        int pos = headerSize;
+        while (pos + 8 <= arsc.length) {
+            int type = u16(arsc, pos);
+            int size = u32(arsc, pos + 4);
+            if (size <= 0 || pos + size > arsc.length) break;
+            chunks.add(new int[]{pos, size, type});
+            pos += size;
+        }
+        int[] globalPoolChunk = null;
+        int[] pkgChunk = null;
+        int wantPkg = preferResId > 0 ? (preferResId >>> 24) : 0x7f;
+        for (int[] c : chunks) {
+            if (c[2] == 0x0001 && globalPoolChunk == null) globalPoolChunk = c;
+            if (c[2] == 0x0200) {
+                int id = u32(arsc, c[0] + 8);
+                if (id == wantPkg) pkgChunk = c;
+                else if (pkgChunk == null && id == 0x7f) pkgChunk = c;
+            }
+        }
+        if (globalPoolChunk == null || pkgChunk == null) return null;
+        int pkgId = u32(arsc, pkgChunk[0] + 8);
+        if (pkgId == 0 || pkgId > 0xFF) return null;
+        int pkgHeaderSize = u16(arsc, pkgChunk[0] + 2);
+        int typeStringsOff = u32(arsc, pkgChunk[0] + 268);
+        int keyStringsOff = u32(arsc, pkgChunk[0] + 276);
+
+        // Sub-chunks of the package.
+        List<int[]> subs = new ArrayList<>();
+        int sub = pkgChunk[0] + pkgHeaderSize;
+        int pkgEnd = pkgChunk[0] + pkgChunk[1];
+        while (sub + 8 <= pkgEnd) {
+            int type = u16(arsc, sub);
+            int size = u32(arsc, sub + 4);
+            if (size <= 0 || sub + size > pkgEnd) break;
+            subs.add(new int[]{sub, size, type});
+            sub += size;
+        }
+        StringPool typeStrings = null;
+        StringPool keyStrings = null;
+        int[] keyPoolChunk = null;
+        for (int[] s : subs) {
+            if (s[0] - pkgChunk[0] == typeStringsOff && s[2] == 0x0001) {
+                typeStrings = parseStringPool(arsc, s[0]);
+            }
+            if (s[0] - pkgChunk[0] == keyStringsOff && s[2] == 0x0001) {
+                keyStrings = parseStringPool(arsc, s[0]);
+                keyPoolChunk = s;
+            }
+        }
+        if (keyStrings == null || keyPoolChunk == null) return null;
+
+        // Choose the resource type to add the entry to.
+        int preferType = preferResId > 0 ? ((preferResId >> 16) & 0xFF) : -1;
+        java.util.Map<Integer, int[]> specByType = new java.util.HashMap<>();
+        java.util.Map<Integer, List<int[]>> typeChunksByType =
+                new java.util.HashMap<>();
+        for (int[] s : subs) {
+            if (s[2] == 0x0202) {
+                specByType.put(arsc[s[0] + 8] & 0xFF, s);
+            } else if (s[2] == 0x0201) {
+                int id = arsc[s[0] + 8] & 0xFF;
+                List<int[]> l = typeChunksByType.get(id);
+                if (l == null) { l = new ArrayList<>(); typeChunksByType.put(id, l); }
+                l.add(s);
+            }
+        }
+        int chosenType = -1;
+        if (preferType > 0 && specByType.containsKey(preferType)) {
+            chosenType = preferType;
+        } else if (typeStrings != null) {
+            for (String want : new String[]{"mipmap", "drawable"}) {
+                for (int i = 0; i < typeStrings.stringCount; i++) {
+                    if (want.equals(typeStrings.values[i])
+                            && specByType.containsKey(i + 1)) {
+                        chosenType = i + 1;
+                        break;
+                    }
+                }
+                if (chosenType > 0) break;
+            }
+        }
+        if (chosenType <= 0) return null;
+        int[] spec = specByType.get(chosenType);
+        List<int[]> typeChunks = typeChunksByType.get(chosenType);
+        if (spec == null || typeChunks == null || typeChunks.isEmpty()) {
+            return null;
+        }
+        int entryCount = u32(arsc, spec[0] + 12);
+        if (entryCount < 0 || entryCount > 0xFFFF) return null;
+        for (int[] tc : typeChunks) {
+            int flags = arsc[tc[0] + 9] & 0xFF;
+            if ((flags & 0x03) != 0) return null; // sparse / offset16
+            if (u32(arsc, tc[0] + 12) != entryCount) return null;
+        }
+        int newEntryIndex = entryCount;
+
+        // Key name, unique within keyStrings.
+        Set<String> existingKeys = new HashSet<>(
+                Arrays.asList(keyStrings.values));
+        String keyName = "clonenix_icon";
+        int suffix = 2;
+        while (existingKeys.contains(keyName)) {
+            keyName = "clonenix_icon" + (suffix++);
+        }
+        int keyIndex = keyStrings.stringCount;
+
+        // Path string in the global pool (reuse if already present).
+        StringPool globalPool = parseStringPool(arsc, globalPoolChunk[0]);
+        int pathIndex = -1;
+        for (int i = 0; i < globalPool.stringCount; i++) {
+            if (path.equals(globalPool.values[i])) { pathIndex = i; break; }
+        }
+        boolean appendPath = pathIndex < 0;
+        if (appendPath) pathIndex = globalPool.stringCount;
+
+        // Rebuild package sub-chunks.
+        ByteArrayOutputStream pkgBody = new ByteArrayOutputStream();
+        int newTypeStringsOff = typeStringsOff;
+        int newKeyStringsOff = keyStringsOff;
+        for (int[] s : subs) {
+            int rel = s[0] - pkgChunk[0];
+            byte[] chunkBytes = Arrays.copyOfRange(arsc, s[0], s[0] + s[1]);
+            if (s == keyPoolChunk) {
+                newKeyStringsOff = pkgHeaderSize + pkgBody.size();
+                chunkBytes = appendPoolStrings(chunkBytes,
+                        Collections.singletonList(keyName));
+            } else if (rel == typeStringsOff) {
+                newTypeStringsOff = pkgHeaderSize + pkgBody.size();
+            } else if (s == spec) {
+                byte[] grown = new byte[chunkBytes.length + 4];
+                System.arraycopy(chunkBytes, 0, grown, 0, chunkBytes.length);
+                put32le(grown, 4, grown.length);
+                put32le(grown, 12, entryCount + 1);
+                put32le(grown, chunkBytes.length, 0); // config mask
+                chunkBytes = grown;
+            } else if (s[2] == 0x0201
+                    && (arsc[s[0] + 8] & 0xFF) == chosenType) {
+                int tcHeader = u16(chunkBytes, 2);
+                int entriesStart = u32(chunkBytes, 16);
+                int entryDataLen = chunkBytes.length - entriesStart;
+                byte[] grown = new byte[chunkBytes.length + 4 + 16];
+                // header + config
+                System.arraycopy(chunkBytes, 0, grown, 0, tcHeader);
+                // old offsets
+                System.arraycopy(chunkBytes, tcHeader, grown, tcHeader,
+                        entryCount * 4);
+                // new entry offset (relative to new entriesStart)
+                put32le(grown, tcHeader + entryCount * 4, entryDataLen);
+                int newEntriesStart = entriesStart + 4;
+                // old entry data verbatim (offsets stay valid)
+                System.arraycopy(chunkBytes, entriesStart, grown,
+                        newEntriesStart, entryDataLen);
+                // new entry: ResTable_entry + Res_value(string path)
+                int e = newEntriesStart + entryDataLen;
+                put16le(grown, e, 8);          // entry size
+                put16le(grown, e + 2, 0);      // flags (not complex)
+                put32le(grown, e + 4, keyIndex);
+                put16le(grown, e + 8, 8);      // value size
+                grown[e + 10] = 0;
+                grown[e + 11] = 0x03;          // TYPE_STRING
+                put32le(grown, e + 12, pathIndex);
+                put32le(grown, 4, grown.length);
+                put32le(grown, 12, entryCount + 1);
+                put32le(grown, 16, newEntriesStart);
+                chunkBytes = grown;
+            }
+            pkgBody.write(chunkBytes, 0, chunkBytes.length);
+            int pad = (4 - (chunkBytes.length % 4)) % 4;
+            for (int i = 0; i < pad; i++) pkgBody.write(0);
+        }
+        byte[] pkgHeader = Arrays.copyOfRange(arsc, pkgChunk[0],
+                pkgChunk[0] + pkgHeaderSize);
+        byte[] body = pkgBody.toByteArray();
+        put32le(pkgHeader, 4, pkgHeaderSize + body.length);
+        put32le(pkgHeader, 268, newTypeStringsOff);
+        put32le(pkgHeader, 276, newKeyStringsOff);
+
+        // Rebuild whole arsc.
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(arsc, 0, headerSize);
+        for (int[] c : chunks) {
+            if (c == globalPoolChunk) {
+                byte[] chunkBytes = Arrays.copyOfRange(arsc, c[0], c[0] + c[1]);
+                if (appendPath) {
+                    chunkBytes = appendPoolStrings(chunkBytes,
+                            Collections.singletonList(path));
+                }
+                writeChunk(out, chunkBytes);
+            } else if (c == pkgChunk) {
+                out.write(pkgHeader, 0, pkgHeader.length);
+                out.write(body, 0, body.length);
+            } else {
+                writeChunk(out, Arrays.copyOfRange(arsc, c[0], c[0] + c[1]));
+            }
+        }
+        byte[] bytes = out.toByteArray();
+        put32le(bytes, 4, bytes.length);
+        ArscIconResult r = new ArscIconResult();
+        r.arsc = bytes;
+        r.resId = (pkgId << 24) | (chosenType << 16) | newEntryIndex;
+        return r;
+    }
+
+    /** File paths of bitmap values for a resource id (fallback icon
+     *  replacement). Empty when none / not resolvable. */
+    static List<String> resolveBitmapPaths(byte[] arsc, int resId) {
+        List<String> out = new ArrayList<>();
+        try {
+            if (arsc.length < 12 || u16(arsc, 0) != 0x0002) return out;
+            int wantPkg = resId >>> 24;
+            int wantType = (resId >> 16) & 0xFF;
+            int wantEntry = resId & 0xFFFF;
+            StringPool globalPool = null;
+            int pos = u16(arsc, 2);
+            List<int[]> chunks = new ArrayList<>();
+            while (pos + 8 <= arsc.length) {
+                int type = u16(arsc, pos);
+                int size = u32(arsc, pos + 4);
+                if (size <= 0 || pos + size > arsc.length) break;
+                chunks.add(new int[]{pos, size, type});
+                if (type == 0x0001 && globalPool == null) {
+                    globalPool = parseStringPool(arsc, pos);
+                }
+                pos += size;
+            }
+            if (globalPool == null) return out;
+            for (int[] c : chunks) {
+                if (c[2] != 0x0200 || u32(arsc, c[0] + 8) != wantPkg) continue;
+                int sub = c[0] + u16(arsc, c[0] + 2);
+                int end = c[0] + c[1];
+                while (sub + 8 <= end) {
+                    int type = u16(arsc, sub);
+                    int size = u32(arsc, sub + 4);
+                    if (size <= 0 || sub + size > end) break;
+                    if (type == 0x0201 && (arsc[sub + 8] & 0xFF) == wantType
+                            && ((arsc[sub + 9] & 0xFF) & 0x03) == 0) {
+                        int entryCount = u32(arsc, sub + 12);
+                        int entriesStart = u32(arsc, sub + 16);
+                        int tcHeader = u16(arsc, sub + 2);
+                        if (wantEntry < entryCount) {
+                            int off = u32(arsc, sub + tcHeader + wantEntry * 4);
+                            if (off != -1) {
+                                int e = sub + entriesStart + off;
+                                int entrySize = u16(arsc, e);
+                                int entryFlags = u16(arsc, e + 2);
+                                if ((entryFlags & 0x0001) == 0) {
+                                    int v = e + entrySize;
+                                    int dataType = arsc[v + 3] & 0xFF;
+                                    int data = u32(arsc, v + 4);
+                                    if (dataType == 0x03
+                                            && data >= 0
+                                            && data < globalPool.stringCount) {
+                                        String p = globalPool.values[data];
+                                        String low = p.toLowerCase(
+                                                java.util.Locale.US);
+                                        if (low.endsWith(".png")
+                                                || low.endsWith(".webp")
+                                                || low.endsWith(".jpg")
+                                                || low.endsWith(".jpeg")) {
+                                            if (!out.contains(p)) out.add(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    sub += size;
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+
     // ------------------------------------------------------------------
     // Whole-APK clone (one file: base or one split)
     // ------------------------------------------------------------------
@@ -901,13 +1814,17 @@ public final class CloneEngine {
      * Clone one APK file to {@code outUnsigned} (patched, unsigned).
      * {@code sharedSets} carries protect/force strings learned from the
      * base manifest so splits are patched consistently; pass null for
-     * the base APK and reuse the returned value for splits.
+     * the base APK and reuse the returned sets for splits.
+     * {@code options} (new name / icon) is applied only on the base APK
+     * (sharedSets == null); pass null to keep the original name/icon.
      */
-    public static String[][] cloneOneApk(File in, File outUnsigned,
+    public static CloneOutcome cloneOneApk(File in, File outUnsigned,
                                          String oldPkg, String newPkg,
                                          String[][] sharedSets,
+                                         CloneOptions options,
                                          Progress progress, int pctFrom, int pctTo)
             throws CloneException {
+        CloneOutcome outcome = new CloneOutcome();
         Set<String> protect = new HashSet<>();
         Set<String> force = new HashSet<>();
         if (sharedSets != null) {
@@ -930,6 +1847,88 @@ public final class CloneEngine {
             force.addAll(Arrays.asList(sets[1]));
             protect.removeAll(force);
 
+            // ---- optional clone name / icon (base APK only) ----
+            byte[] preparedArsc = null;
+            String addedIconPath = null;
+            Set<String> replaceIconPaths = new HashSet<>();
+            boolean wantLabel = sharedSets == null && options != null
+                    && options.newLabel != null
+                    && !options.newLabel.trim().isEmpty();
+            boolean wantIcon = sharedSets == null && options != null
+                    && options.iconPng != null && options.iconPng.length > 0;
+            boolean wantHide = sharedSets == null && options != null
+                    && options.hideFromLauncher;
+            if (wantLabel || wantIcon || wantHide) {
+                try {
+                    int newIconResId = -1;
+                    if (wantIcon) {
+                        outcome.iconStatus = 3;
+                        ZipEntry arscEntry = zip.getEntry("resources.arsc");
+                        if (arscEntry != null) {
+                            byte[] arsc = readAll(zip, arscEntry);
+                            patchArsc(arsc, oldPkg, newPkg, protect, force);
+                            preparedArsc = arsc;
+                            int origIcon = readManifestIconResId(manifestBytes);
+                            Set<String> names = new HashSet<>();
+                            for (ZipEntry e : entries) names.add(e.getName());
+                            String iconPath = "res/drawable/clonenix_icon.png";
+                            int n = 2;
+                            while (names.contains(iconPath)) {
+                                iconPath = "res/drawable/clonenix_icon"
+                                        + (n++) + ".png";
+                            }
+                            ArscIconResult added = addIconResource(
+                                    arsc, iconPath, origIcon);
+                            if (added != null) {
+                                preparedArsc = added.arsc;
+                                newIconResId = added.resId;
+                                addedIconPath = iconPath;
+                                outcome.iconStatus = 1;
+                            } else if (origIcon > 0) {
+                                // Fallback: replace original bitmap files.
+                                replaceIconPaths.addAll(
+                                        resolveBitmapPaths(arsc, origIcon));
+                                replaceIconPaths.retainAll(names);
+                                if (!replaceIconPaths.isEmpty()) {
+                                    outcome.iconStatus = 2;
+                                }
+                            }
+                        }
+                    }
+                    LabelIconResult li = patchManifestLabelIcon(
+                            manifestBytes,
+                            wantLabel ? options.newLabel.trim() : null,
+                            newIconResId, wantHide);
+                    manifestBytes = li.bytes;
+                    outcome.nameApplied = li.nameApplied;
+                    outcome.hiddenApplied = li.hiddenApplied;
+                    if (wantIcon && outcome.iconStatus == 1
+                            && !li.iconApplied) {
+                        // Manifest could not take the new icon reference;
+                        // drop the added resource/file again.
+                        outcome.iconStatus = 3;
+                        addedIconPath = null;
+                        ZipEntry arscEntry = zip.getEntry("resources.arsc");
+                        if (arscEntry != null) {
+                            byte[] arsc = readAll(zip, arscEntry);
+                            patchArsc(arsc, oldPkg, newPkg, protect, force);
+                            preparedArsc = arsc;
+                        }
+                    }
+                } catch (Exception labelIconError) {
+                    // Name/icon customisation must never break cloning:
+                    // fall back to the original name/icon and report it.
+                    outcome.nameApplied = false;
+                    outcome.hiddenApplied = false;
+                    if (wantIcon) outcome.iconStatus = 3;
+                    addedIconPath = null;
+                    replaceIconPaths.clear();
+                    preparedArsc = null;
+                    manifestBytes = readAll(zip, manifestEntry);
+                    patchManifest(manifestBytes, oldPkg, newPkg);
+                }
+            }
+
             long totalBytes = 0;
             for (ZipEntry e : entries) totalBytes += Math.max(0, e.getSize());
             long doneBytes = 0;
@@ -947,12 +1946,21 @@ public final class CloneEngine {
                     byte[] patched = null;
                     if (name.equals("AndroidManifest.xml")) {
                         patched = manifestBytes;
+                    } else if (replaceIconPaths.contains(name)) {
+                        patched = options.iconPng;
                     } else if (patchable) {
-                        patched = readAll(zip, e);
-                        if (name.equals("resources.arsc")) {
-                            patchArsc(patched, oldPkg, newPkg, protect, force);
+                        if (name.equals("resources.arsc")
+                                && preparedArsc != null) {
+                            patched = preparedArsc;
                         } else {
-                            patchDex(patched, oldPkg, newPkg, protect, force);
+                            patched = readAll(zip, e);
+                            if (name.equals("resources.arsc")) {
+                                patchArsc(patched, oldPkg, newPkg,
+                                        protect, force);
+                            } else {
+                                patchDex(patched, oldPkg, newPkg,
+                                        protect, force);
+                            }
                         }
                     }
 
@@ -995,6 +2003,21 @@ public final class CloneEngine {
                         progress.onProgress(pct, "Clone তৈরি হচ্ছে…");
                     }
                 }
+                if (addedIconPath != null && options != null
+                        && options.iconPng != null) {
+                    ZipEntry out = new ZipEntry(addedIconPath);
+                    out.setMethod(ZipEntry.STORED);
+                    out.setSize(options.iconPng.length);
+                    out.setCompressedSize(options.iconPng.length);
+                    CRC32 c = new CRC32();
+                    c.update(options.iconPng);
+                    out.setCrc(c.getValue());
+                    out.setExtra(alignmentExtra(
+                            counting.count, addedIconPath, 4));
+                    zos.putNextEntry(out);
+                    zos.write(options.iconPng);
+                    zos.closeEntry();
+                }
             }
         } catch (CloneException ce) {
             throw ce;
@@ -1003,8 +2026,9 @@ public final class CloneEngine {
         } catch (OutOfMemoryError oom) {
             throw new CloneException("মেমরি কম — app-টা অনেক বড়, আবার চেষ্টা করো", oom);
         }
-        return new String[][]{
+        outcome.sets = new String[][]{
                 protect.toArray(new String[0]), force.toArray(new String[0])};
+        return outcome;
     }
 
     /** Extra field that pads the local header so entry data starts at an

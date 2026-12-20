@@ -16,12 +16,14 @@ sed 's|<manifest |<manifest package="com.eshan.clonenix" |' \
   app/src/main/AndroidManifest.xml > $W/AndroidManifest.xml
 
 $BT/aapt2 compile --dir app/src/main/res -o $W/res.zip
+mkdir -p $W/gen
 $BT/aapt2 link -o $W/base.apk -I $AJAR --manifest $W/AndroidManifest.xml \
   --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code $VC --version-name $VN $W/res.zip
+  --version-code $VC --version-name $VN --java $W/gen $W/res.zip
 
 javac -encoding UTF-8 -source 17 -target 17 -cp "$AJAR:libs/apksig.jar" -d $W/classes \
-  app/src/main/java/com/eshan/clonenix/*.java
+  app/src/main/java/com/eshan/clonenix/*.java \
+  $(find $W/gen -name '*.java')
 
 cd $W/classes && jar cf $W/app.jar . && cd - >/dev/null
 $BT/d8 --min-api 26 --lib $AJAR --output $W/dex $W/app.jar libs/apksig.jar

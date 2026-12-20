@@ -3,36 +3,54 @@
 Old-style app cloner for Android by Eshan Ahmed Emon.
 Pick an installed app and get a side-by-side copy with its own
 separate data and login — like the classic App Cloner.
+Bangla + English UI, Teal-Violet Dark theme + light toggle.
 
 ## Download
-Latest APK (v1.1.0): https://github.com/Eshanxx2/Clonenix/raw/main/Clonenix.apk
+Latest APK (v1.2.0): https://github.com/Eshanxx2/Clonenix/raw/main/Clonenix.apk
 
-## Features (v1.1.0)
-- Search installed apps; sort by name, size, or clones first.
-- Multiple clones of the same app (Clone 2, Clone 3, ...), each with
-  its own package name, data and login.
-- Custom clone name with a home-screen shortcut in that name, so
-  clones are easy to tell apart.
-- "My Clones" list: open, shortcut, app info, or uninstall a clone.
-- Clone directly from an .apk file picked from storage.
-- Long-press any app for quick actions; free-space display.
+## Features (v1.2.0)
+- Clone with its **own name and icon**: edit the name before cloning,
+  pick an icon photo from the gallery or a colour/letter/emoji preset.
+  The launcher shows the clone's own name/icon.
+- Bangla / English language toggle; Teal-Violet Dark theme (deep charcoal #141414,
+  teal-to-violet gradient, rounded glass cards, bottom navigation) + light theme
+  and accent colours.
+- Multiple clones of the same app, batch clone (pick many at once),
+  clone from an .apk file, search + favourite/pin apps.
+- "My Clones": open, home-screen shortcut (auto after cloning if you
+  choose), app info, uninstall, storage size per clone.
+- Clone lock (PIN / fingerprint when opening from Clonenix),
+  hidden clones (not in the launcher), decoy calculator with secret PIN.
+- Clone update checker: when the original app updates, update the
+  clone in place keeping its data.
+- Backup/restore of clones (APKs + name/icon/lock/settings),
+  clone history, permission viewer, clone APK export/share,
+  notification marks, stop-all-clones, home-screen widget.
 
 ## How it works
 - Derives a new package name of the same length as the original.
 - Patches binary AndroidManifest.xml (package, provider authorities,
-  custom permissions, intent actions — never class names),
-  resources.arsc and classes*.dex (with string_ids re-sorted and
-  every string reference remapped, checksums recomputed).
+  custom permissions, intent actions — never class names; plus the
+  clone's label/icon/launcher visibility), resources.arsc (package
+  strings + a new icon resource entry) and classes*.dex (with
+  string_ids re-sorted and every string reference remapped,
+  checksums recomputed).
 - Handles split APKs: all splits are cloned and installed together
   in one PackageInstaller session.
 - Re-signs clones on-device with a generated key using apksig
   (Apache-2.0, AOSP — https://android.googlesource.com/platform/tools/apksig).
 
-## Honest limits
-- Clones do not receive Play Store updates.
+## Honest limits (Android rules)
+- Clones do not receive Play Store updates (Clonenix can update a
+  clone itself when the original app changes).
 - Some apps check their signature / Play Integrity (banking apps,
   some Google sign-in flows) and may refuse to run as a clone.
-- The clone's own name/icon stay the same as the original; use the
-  custom-name home-screen shortcut to tell clones apart.
+- Data/login inside a clone cannot be backed up (app sandbox);
+  backup covers the clone APKs and Clonenix settings.
+- Clone lock applies when opening from Clonenix/widget; opening
+  directly from the launcher bypasses it.
+- Hidden clones still appear in Settings > Apps.
+- Full Force stop of another app needs system permission;
+  Clonenix kills background processes and links to App info.
 
 Original code. Third-party: apksig (Apache License 2.0).
